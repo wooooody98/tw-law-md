@@ -1,0 +1,63 @@
+name: Weekly sync from lianghsun/tw-law
+
+on:
+  # 每週二 03:30 UTC（台北時間 11:30）— 挑 lianghsun 通常已更新完的時間
+  schedule:
+    - cron: "30 3 * * 2"
+  workflow_dispatch:  # 手動觸發
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install datasets pyarrow
+
+      - name: Rebuild MD + SQLite + Parquet
+        run: |
+          mkdir -p output
+          python scripts/build_tw_law_md.py --output-dir output/tw-law-md --sqlite-path output/tw-law.db
+          # parquet 從 sqlite 生成（推 HF 用的邏輯），本 repo 一併提交
+          python - <<'PY'
+          import sqlite3, pyarrow as pa, pyarrow.parquet as pq
+          c = sqlite3.connect("output/tw-law.db")
+          c.row_factory = sqlite3.Row
+          rows = [dict(r) for r in c.execute("SELECT pcode,name,name_en,level,category,modified_date,source_url,md_content FROM laws ORDER BY pcode")]
+          pq.write_table(pa.Table.from_pylist(rows), "output/tw-law.parquet", compression="snappy")
+          print(f"parquet: {len(rows)} laws")
+          PY
+
+      - name: Replace repo content atomically
+        run: |
+          rm -rf tw-law-md tw-law.db tw-law.parquet
+          mv output/tw-law-md tw-law-md
+          mv output/tw-law.db tw-law.db
+          mv output/tw-law.parquet tw-law.parquet
+
+      - name: Commit changes if any
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add tw-law-md tw-law.db tw-law.parquet
+          if git diff --cached --quiet; then
+            echo "No changes — lianghsun/tw-law 本週無異動"
+            exit 0
+          fi
+          # 統計變動
+          ADDED=$(git diff --cached --name-only --diff-filter=A -- tw-law-md | wc -l | tr -d ' ')
+          MODIFIED=$(git diff --cached --name-only --diff-filter=M -- tw-law-md | wc -l | tr -d ' ')
+          DELETED=$(git diff --cached --name-only --diff-filter=D -- tw-law-md | wc -l | tr -d ' ')
+          git commit -m "Weekly sync: +${ADDED} M${MODIFIED} -${DELETED} laws ($(date -u +%Y-%m-%d))"
+          git push
